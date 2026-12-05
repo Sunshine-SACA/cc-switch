@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { readLocalCache, writeLocalCache } from "@/lib/localCache";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import {
+  PLUGIN_CLI_NOT_INSTALLED,
   pluginsApi,
   type PluginActionOutcome,
   type PluginApp,
@@ -27,21 +29,58 @@ export const pluginKeys = {
 
 const installedCacheKey = (app: PluginApp) => `plugins:${app}:installed`;
 
-/** 每个应用进行中的写操作数，和操作结束后要重读的查询。 */
+/** 每个应用进行中的写操作数、各条目的转圈状态，和操作结束后要重读的查询。 */
 const pending = new Map<PluginApp, number>();
 const reconcileTargets = new Map<PluginApp, Set<ReconcileTarget>>();
+const EMPTY_BUSY: Readonly<Record<string, string>> = Object.freeze({});
+const busyByApp = new Map<PluginApp, Readonly<Record<string, string>>>();
+const busyListeners = new Set<() => void>();
+
+function emitBusy() {
+  for (const listener of busyListeners) listener();
+}
+
+function subscribeBusy(listener: () => void) {
+  busyListeners.add(listener);
+  return () => {
+    busyListeners.delete(listener);
+  };
+}
+
+function busySnapshot(app: PluginApp): Readonly<Record<string, string>> {
+  return busyByApp.get(app) ?? EMPTY_BUSY;
+}
+
+function setBusyKey(app: PluginApp, key: string, action: string) {
+  busyByApp.set(app, { ...busySnapshot(app), [key]: action });
+  emitBusy();
+}
+
+function clearBusyKey(app: PluginApp, key: string) {
+  const prev = busyByApp.get(app);
+  if (!prev || !(key in prev)) return;
+  const next = { ...prev };
+  delete next[key];
+  if (Object.keys(next).length === 0) {
+    busyByApp.delete(app);
+  } else {
+    busyByApp.set(app, next);
+  }
+  emitBusy();
+}
+
+export const isPluginWriteBusy = (app: PluginApp, key: string) =>
+  Boolean(busySnapshot(app)[key]);
 
 export const hasPendingPluginWrites = (app: PluginApp) =>
   (pending.get(app) ?? 0) > 0;
-
-/** 本次运行里已经在后台预读过已安装列表的应用。 */
-const prefetched = new Set<PluginApp>();
 
 /** 只给测试用：用例之间清掉模块级状态。 */
 export function resetPluginWriteState() {
   pending.clear();
   reconcileTargets.clear();
-  prefetched.clear();
+  busyByApp.clear();
+  emitBusy();
 }
 
 /** 有写操作在跑时不自动刷新：刷新读到的是操作前的状态，会把乐观结果盖回去。 */
@@ -62,22 +101,11 @@ export const installedPluginsQuery = (app: PluginApp) => ({
   staleTime: 15_000,
   retry: false,
   refetchOnMount: idleOnly(app),
-  // 用户可能在终端里用 CLI 改过：切回窗口时重读（便宜的那条）
-  refetchOnWindowFocus: idleOnly(app),
+  // 用户可能在终端里用 CLI 改过：切回窗口时重读（CLI 未装时不反复重探）
+  refetchOnWindowFocus: (query: { state: { error: unknown } }) =>
+    !hasPendingPluginWrites(app) &&
+    extractErrorMessage(query.state.error) !== PLUGIN_CLI_NOT_INSTALLED,
 });
-
-/**
- * 在后台读好另一个应用的已安装列表，切过去不用等。每个应用一次运行只预读一次：应用多了以后
- * 每次打开页面都给每个应用起一个 CLI 太重，之后切过去时本地缓存先显示、再在后台刷新。
- */
-export function prefetchInstalledOnce(
-  queryClient: QueryClient,
-  app: PluginApp,
-) {
-  if (prefetched.has(app)) return;
-  prefetched.add(app);
-  void queryClient.prefetchQuery(installedPluginsQuery(app));
-}
 
 export const pluginCatalogQuery = (app: PluginApp) => ({
   queryKey: pluginKeys.catalog(app),
@@ -98,24 +126,31 @@ export const pluginMarketplacesQuery = (app: PluginApp) => ({
 type ReconcileTarget = "installed" | "catalog" | "marketplaces";
 type InstalledPatch = (entries: PluginEntry[]) => PluginEntry[];
 
-const sameEntry = (a: PluginEntry, b: PluginEntry) =>
-  a.id === b.id && (a.scope ?? null) === (b.scope ?? null);
+/** Claude Code 非 user 范围（project / local）条目的项目路径；其它范围和应用返回 null。 */
+export const projectPathOf = (entry: PluginEntry): string | null =>
+  entry.scope === "user" ? null : entry.projectPath?.trim() || null;
 
-/** 乐观补丁：都按条目 id 作用在「当前」数据上，几个操作交错时互不覆盖。 */
+/** 同一插件可在不同项目装多份 local / project 范围，按 id、scope 和 projectPath 共同识别。 */
+export const samePluginEntry = (a: PluginEntry, b: PluginEntry) =>
+  a.id === b.id &&
+  (a.scope || null) === (b.scope || null) &&
+  projectPathOf(a) === projectPathOf(b);
+
+/** 乐观补丁：都按条目身份作用在「当前」数据上，几个操作交错时互不覆盖。 */
 export const pluginPatches = {
   setEnabled:
     (target: PluginEntry, enabled: boolean): InstalledPatch =>
     (entries) =>
-      entries.map((e) => (sameEntry(e, target) ? { ...e, enabled } : e)),
+      entries.map((e) => (samePluginEntry(e, target) ? { ...e, enabled } : e)),
   remove:
     (target: PluginEntry): InstalledPatch =>
     (entries) =>
-      entries.filter((e) => !sameEntry(e, target)),
+      entries.filter((e) => !samePluginEntry(e, target)),
   /** 加回（卸载失败时）或加入（装好后）；已经在就不重复加。 */
   add:
     (target: PluginEntry, index?: number): InstalledPatch =>
     (entries) => {
-      if (entries.some((e) => sameEntry(e, target))) return entries;
+      if (entries.some((e) => samePluginEntry(e, target))) return entries;
       const next = [...entries];
       next.splice(index ?? next.length, 0, target);
       return next;
@@ -134,6 +169,7 @@ export const isRemovable = (entry: PluginEntry) =>
 export function installedFromCatalog(
   app: PluginApp,
   entry: PluginEntry,
+  enabled = true,
 ): PluginEntry {
   const id = installedIdOf(entry);
   return {
@@ -143,11 +179,13 @@ export function installedFromCatalog(
     // 没有市场概念的应用（OpenClaw、Pi）已装条目不显示来源
     marketplace: app === "openclaw" || app === "pi" ? "" : entry.marketplace,
     installedId: null,
+    catalogId: null,
     installed: true,
-    enabled: true,
+    enabled,
     manageable: true,
     removable: true,
     scope: app === "claude" ? "user" : null,
+    projectPath: null,
   };
 }
 
@@ -159,7 +197,7 @@ interface PluginWrite {
   /** 发出请求前就改界面；失败时用 revert 改回 */
   optimistic?: { apply: InstalledPatch; revert: InstalledPatch };
   /** 成功后立即改界面（不等对账） */
-  onSuccess?: InstalledPatch;
+  onSuccess?: (outcome: PluginActionOutcome) => InstalledPatch;
   /** 操作结束后要在后台重读的查询 */
   reconcile: ReconcileTarget[];
 }
@@ -201,18 +239,22 @@ export interface PluginWriteResult {
   error?: unknown;
 }
 
-/** 插件页的写操作。`busy` 是进行中操作的 key → 操作名，供行内显示转圈。 */
+/**
+ * 插件页的写操作。`busy` 按应用存在模块级，切到别的应用或离开页面再回来时，
+ * 还没跑完的操作继续转圈并禁用对应控件。
+ */
 export function usePluginWrites(app: PluginApp) {
   const queryClient = useQueryClient();
-  const [busy, setBusy] = useState<Record<string, string>>({});
-
-  // 换应用时转圈状态不跟过去（那边的操作照常在后台跑完、对账）
-  useEffect(() => setBusy({}), [app]);
+  const busy = useSyncExternalStore(
+    subscribeBusy,
+    () => busySnapshot(app),
+    () => EMPTY_BUSY,
+  );
 
   const run = useCallback(
     async (write: PluginWrite): Promise<PluginWriteResult> => {
       pending.set(app, (pending.get(app) ?? 0) + 1);
-      setBusy((prev) => ({ ...prev, [write.key]: write.action }));
+      setBusyKey(app, write.key, write.action);
       try {
         if (write.optimistic) {
           // 正在跑的刷新读的是操作前的状态，晚到会把乐观结果盖掉
@@ -225,7 +267,7 @@ export function usePluginWrites(app: PluginApp) {
         try {
           const outcome = await write.task();
           if (write.onSuccess)
-            patchInstalled(queryClient, app, write.onSuccess);
+            patchInstalled(queryClient, app, write.onSuccess(outcome));
           return { ok: true, outcome };
         } catch (error) {
           if (write.optimistic) {
@@ -234,11 +276,7 @@ export function usePluginWrites(app: PluginApp) {
           return { ok: false, error };
         }
       } finally {
-        setBusy((prev) => {
-          const next = { ...prev };
-          delete next[write.key];
-          return next;
-        });
+        clearBusyKey(app, write.key);
         finishWrite(queryClient, app, write.reconcile);
       }
     },

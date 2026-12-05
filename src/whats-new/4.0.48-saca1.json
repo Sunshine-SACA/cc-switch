@@ -1,0 +1,26 @@
+{
+  "version": "4.0.48-saca1",
+  "items": [
+    {
+      "type": "new",
+      "zh": "同步上游 v4.0.48：Qoder CLI、Antigravity 登录等",
+      "zh-TW": "同步上游 v4.0.48：Qoder CLI、Antigravity 登入等",
+      "en": "Sync upstream v4.0.48: Qoder CLI, Antigravity login and more",
+      "ja": "上流 v4.0.48 に同期：Qoder CLI、Antigravity ログインなど"
+    },
+    {
+      "type": "improve",
+      "zh": "同步上游流式响应重构、SSE 缓冲与系统代理重试优化",
+      "zh-TW": "同步上游串流回應重構、SSE 緩衝與系統代理重試最佳化",
+      "en": "Adopt upstream streaming refactor, SSE buffering and proxy retry",
+      "ja": "上流のストリーミング再構築、SSE バッファ、プロキシ再試行を採用"
+    },
+    {
+      "type": "fix",
+      "zh": "保留 SACA 定制：超大字段裁剪、thinking 过滤与连接复用补丁",
+      "zh-TW": "保留 SACA 定製：超大欄位裁剪、thinking 過濾與連線複用補丁",
+      "en": "Keep SACA patches: payload trimming, thinking filtering, connection reuse",
+      "ja": "SACA 修正を維持：巨大フィールド削減、thinking フィルタ、接続再利用"
+    }
+  ]
+}

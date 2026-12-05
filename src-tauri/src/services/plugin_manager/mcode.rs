@@ -26,10 +26,12 @@ fn parse_entry(item: &Value, installed: bool) -> Option<PluginEntry> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         scope: None,
+        project_path: None,
         manageable: true,
         removable: true,
         installable: true,
         installed_id: None,
+        catalog_id: None,
         install_path: None,
         updated_at: None,
         id,
