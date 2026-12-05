@@ -2827,7 +2827,6 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn sse_usage_collector_bounds_events_and_preserves_head_and_tail() {
         let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
