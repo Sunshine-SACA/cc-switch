@@ -18,8 +18,6 @@ impl RequestForwarder {
         body_bytes: Vec<u8>,
         request_is_streaming: bool,
         preserve_exact_header_case: bool,
-        resolved_claude_api_format: Option<&str>,
-        app_type: &AppType,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ProxyResponse, ProxyError> {
         // 确定超时
@@ -94,15 +92,6 @@ impl RequestForwarder {
                         at.saturating_duration_since(tokio::time::Instant::now())
                     });
                     request = request.timeout(total);
-                }
-                // openai_responses / Codex 流式上游（CPA）常回 Connection: close，
-                // reqwest 连接池仍会把连接放回复用，半关闭连接导致空流/502（FWD-004）。
-                // 显式声明不复用，强制每次流式请求新建 TCP。
-                if request_is_streaming
-                    && (matches!(resolved_claude_api_format, Some("openai_responses"))
-                        || matches!(app_type, AppType::Codex | AppType::GrokBuild))
-                {
-                    request = request.header("Connection", "close");
                 }
                 for (key, value) in &headers {
                     request = request.header(key, value);

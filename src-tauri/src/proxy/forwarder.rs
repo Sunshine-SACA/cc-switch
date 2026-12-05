@@ -2581,6 +2581,19 @@ impl RequestForwarder {
             }
         }
 
+        // openai_responses / Codex 流式上游（CPA）常回 Connection: close，
+        // reqwest 连接池仍会把连接放回复用，半关闭连接导致空流/502（FWD-004）。
+        // 显式声明不复用，强制每次流式请求新建 TCP。
+        if request_is_streaming
+            && (matches!(resolved_claude_api_format.as_deref(), Some("openai_responses"))
+                || matches!(app_type, AppType::Codex | AppType::GrokBuild))
+        {
+            ordered_headers.insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
+
         reject_proxy_placeholder_for_managed_account_upstream(&url, &ordered_headers)?;
 
         // 日志目标 URL 的脱敏分两种情形：
@@ -2644,8 +2657,6 @@ impl RequestForwarder {
                 body_bytes,
                 request_is_streaming,
                 preserve_exact_header_case,
-                resolved_claude_api_format.as_deref(),
-                app_type,
                 auto_deadline,
             )
             .await?;
